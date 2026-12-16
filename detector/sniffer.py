@@ -14,12 +14,13 @@ class Sniffer:
         self.iface = iface
         self.engine = engine
         self.on_alert = on_alert                  # callback: what to do with an Alert
-        self.own_ip = get_if_addr(iface)          # Mac's IP on this interface
-        self._sniffer = None
+        self.own_ip = None                        # read in start(): the interface may not exist yet        self._sniffer = None
 
     def start(self):
         if self._sniffer is not None:
+            self.own_ip = get_if_addr(self.iface)     # raises ValueError if the interface is missing
             return
+        self.own_ip = get_if_addr(self.iface)
         self._sniffer = AsyncSniffer(iface=self.iface, filter=BPF_FILTER, prn=self._handle_packet, store=False)
         self._sniffer.start()
 
