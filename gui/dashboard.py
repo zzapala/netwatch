@@ -1,18 +1,38 @@
+"""NetWatch web dashboard (NiceGUI)."""
+
+import time                                   
 from dataclasses import asdict
 from datetime import datetime
 
 from nicegui import run, ui
 
 from scanner.discovery import discover
+from scanner.ports import scan_ports          
 
+# ---------- lab configuration ----------
 IFACE = "bridge100"
 NETWORK = "192.168.64.0/24"
+
+# port presets for the Ports tab
+COMMON_PORTS = [21, 22, 23, 25, 53, 80, 110, 139, 143, 443, 445, 993, 995,
+                1433, 3306, 3389, 5432, 5900, 6379, 8000, 8080, 8443, 9200, 27017]
+PORT_PRESETS = {
+    "Common ports (24)": COMMON_PORTS,
+    "Ports 1-1024": list(range(1, 1025)),
+    "Ports 1-10000": list(range(1, 10001)),
+}
 
 DEVICE_COLUMNS = [
     {"name": "ip", "label": "IP address", "field": "ip", "sortable": True, "align": "left"},
     {"name": "mac", "label": "MAC address", "field": "mac", "align": "left"},
     {"name": "vendor", "label": "Vendor", "field": "vendor", "align": "left"},
 ]
+PORT_COLUMNS = [                                                              
+    {"name": "port", "label": "Port", "field": "port", "sortable": True, "align": "left"},
+    {"name": "service", "label": "Service (guessed from port number)", "field": "service", "align": "left"},
+]
+
+scan_state = {"progress": 0.0}
 
 
 def build_ui():
@@ -25,20 +45,27 @@ def build_ui():
         alerts_tab = ui.tab("Alerts", icon="warning")
 
     with ui.tab_panels(tabs, value=devices_tab).classes("w-full"):
+        with ui.tab_panel(ports_tab):                                         
+            ip_input = _build_ports_panel()                                   
         with ui.tab_panel(devices_tab):
-            _build_devices_panel()
-        with ui.tab_panel(ports_tab):
-            ui.label("Coming soon")
+            _build_devices_panel(on_device_selected=lambda ip: _open_ports_for(ip, ip_input, tabs, ports_tab))
         with ui.tab_panel(alerts_tab):
             ui.label("Coming soon")
 
 
-def _build_devices_panel():
+def _open_ports_for(ip, ip_input, tabs, ports_tab):                           
+    ip_input.value = ip
+    tabs.value = ports_tab
+
+
+# ---------- Devices ----------
+def _build_devices_panel(on_device_selected):                                 
     with ui.row().classes("items-center gap-4"):
         scan_button = ui.button("Scan network", icon="search")
         status = ui.label(f"Network {NETWORK} on {IFACE}").classes("text-gray-500")
 
     table = ui.table(columns=DEVICE_COLUMNS, rows=[], row_key="mac").classes("w-full")
+    ui.label("Click a device to scan its ports.").classes("text-sm text-gray-500")   
 
     async def on_scan_click():
         scan_button.disable()
@@ -54,3 +81,48 @@ def _build_devices_panel():
         scan_button.enable()
 
     scan_button.on_click(on_scan_click)
+    table.on("rowClick", lambda e: on_device_selected(e.args[1]["ip"]))       
+
+
+# ---------- Ports ----------                                                 
+def _build_ports_panel():
+    with ui.row().classes("items-end gap-4"):
+        ip_input = ui.input("Target IP", value="192.168.64.4").classes("w-48")
+        preset = ui.select(list(PORT_PRESETS), value="Common ports (24)", label="Ports").classes("w-48")
+        start_button = ui.button("Start scan", icon="play_arrow")
+
+    progress = ui.linear_progress(value=0, show_value=False).classes("w-full")
+    status = ui.label("").classes("text-gray-500")
+    table = ui.table(columns=PORT_COLUMNS, rows=[], row_key="port").classes("w-full")
+
+    def on_progress(fraction):
+        # called from the scanner's worker thread: only store the value
+        scan_state["progress"] = fraction
+
+    def refresh_progress():
+        # runs in the UI loop: safe to update the progress bar here
+        progress.value = scan_state["progress"]
+
+    ui.timer(0.1, refresh_progress)
+
+    async def on_start_click():
+        ip = ip_input.value.strip()
+        ports = PORT_PRESETS[preset.value]
+        start_button.disable()
+        scan_state["progress"] = 0.0
+        table.rows = []
+        status.text = f"Scanning {len(ports)} ports on {ip}..."
+        started = time.perf_counter()
+        try:
+            open_ports = await run.io_bound(scan_ports, ip, ports, on_progress=on_progress)
+        except Exception as exc:  # UI boundary: e.g. invalid IP address
+            status.text = f"Scan failed: {exc}"
+            start_button.enable()
+            return
+        elapsed = time.perf_counter() - started
+        table.rows = [asdict(p) for p in open_ports]
+        status.text = f"{len(open_ports)} open port(s) on {ip} - {len(ports)} ports scanned in {elapsed:.1f} s"
+        start_button.enable()
+
+    start_button.on_click(on_start_click)
+    return ip_input
