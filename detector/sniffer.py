@@ -15,6 +15,7 @@ class Sniffer:
         self.engine = engine
         self.on_alert = on_alert                  # callback: what to do with an Alert
         self.own_ip = None                        # read in start(): the interface may not exist yet        self._sniffer = None
+        self._sniffer = None 
 
     def start(self):
         if self._sniffer is not None:
