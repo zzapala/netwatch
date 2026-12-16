@@ -1,17 +1,23 @@
 """NetWatch web dashboard (NiceGUI)."""
 
+import queue
 import time                                   
 from dataclasses import asdict
 from datetime import datetime
 
 from nicegui import run, ui
+from nicegui import app
 
 from scanner.discovery import discover
 from scanner.ports import scan_ports          
+from detector.engine import DetectionEngine
+from detector.sniffer import Sniffer
+from storage.db import init_db, load_alerts, save_alert
 
 # ---------- lab configuration ----------
 IFACE = "bridge100"
 NETWORK = "192.168.64.0/24"
+GATEWAY_IP = "192.168.64.1"
 
 # port presets for the Ports tab
 COMMON_PORTS = [21, 22, 23, 25, 53, 80, 110, 139, 143, 443, 445, 993, 995,
@@ -31,13 +37,42 @@ PORT_COLUMNS = [
     {"name": "port", "label": "Port", "field": "port", "sortable": True, "align": "left"},
     {"name": "service", "label": "Service (guessed from port number)", "field": "service", "align": "left"},
 ]
+ALERT_COLUMNS = [
+    {"name": "time", "label": "Time", "field": "time", "align": "left"},
+    {"name": "severity", "label": "Severity", "field": "severity", "align": "left"},
+    {"name": "type", "label": "Type", "field": "type", "align": "left"},
+    {"name": "source_ip", "label": "Source", "field": "source_ip", "align": "left"},
+    {"name": "details", "label": "Details", "field": "details", "align": "left"},
+]
+
+# colored badge for the severity column (Quasar template used by NiceGUI tables)
+SEVERITY_BADGE = """
+<q-td :props="props">
+  <q-badge :color="props.value === 'high' ? 'red' : (props.value === 'medium' ? 'orange' : 'grey')">
+    {{ props.value }}
+  </q-badge>
+</q-td>
+"""
 
 scan_state = {"progress": 0.0}
+
+# live monitoring: the sniffer thread puts alerts into a thread-safe queue,
+# a ui.timer in the Alerts tab takes them out and updates the table
+engine = DetectionEngine(gateway_ip=GATEWAY_IP)
+alert_queue = queue.Queue()
+sniffer = Sniffer(iface=IFACE, engine=engine, on_alert=alert_queue.put)
+
+# stop the background sniffer cleanly when the server shuts down (Ctrl+C)
+app.on_shutdown(sniffer.stop)
+
+init_db()   # create netwatch.db / the alerts table on first run
 
 
 def build_ui():
     with ui.header().classes("items-center bg-slate-800"):
         ui.label("NetWatch").classes("text-xl font-bold")
+        ui.space()
+        monitor_switch = ui.switch("Live monitoring").props("color=green dark")
 
     with ui.tabs().classes("w-full") as tabs:
         devices_tab = ui.tab("Devices", icon="lan")
@@ -50,7 +85,28 @@ def build_ui():
         with ui.tab_panel(devices_tab):
             _build_devices_panel(on_device_selected=lambda ip: _open_ports_for(ip, ip_input, tabs, ports_tab))
         with ui.tab_panel(alerts_tab):
-            ui.label("Coming soon")
+            alert_counter = _build_alerts_panel()
+
+    # Alerts tab label shows the number of new alerts
+    def refresh_alert_tab_label():
+        count = alert_counter["count"]
+        alerts_tab.props(f'label="Alerts ({count})"' if count else 'label="Alerts"')
+
+    ui.timer(1.0, refresh_alert_tab_label)
+
+    def toggle_monitoring(e):
+        if e.value:
+            try:
+                sniffer.start()
+                ui.notify(f"Monitoring {IFACE}", type="positive")
+            except Exception as exc:  # UI boundary: e.g. interface missing because the VM is off
+                monitor_switch.value = False
+                ui.notify(f"Could not start sniffer: {exc}", type="negative", multi_line=True)
+        else:
+            sniffer.stop()
+            ui.notify("Monitoring stopped")
+
+    monitor_switch.on_value_change(toggle_monitoring)
 
 
 def _open_ports_for(ip, ip_input, tabs, ports_tab):                           
@@ -126,3 +182,57 @@ def _build_ports_panel():
 
     start_button.on_click(on_start_click)
     return ip_input
+
+
+# ---------- Alerts ----------
+def _alert_to_row(alert, row_id):
+    row = asdict(alert)
+    row["id"] = row_id
+    row["time"] = datetime.fromtimestamp(alert.time).strftime("%Y-%m-%d %H:%M:%S")
+    return row
+
+
+def _build_alerts_panel():
+    counter = {"count": 0}
+
+    with ui.row().classes("items-center gap-4"):
+        info = ui.label("Turn on live monitoring (top right) to see alerts.").classes("text-gray-500")
+        clear_button = ui.button("Clear view", icon="visibility_off", color="grey")
+
+    table = ui.table(columns=ALERT_COLUMNS, rows=[], row_key="id").classes("w-full")
+    table.add_slot("body-cell-severity", SEVERITY_BADGE)
+
+    # show alert history from previous runs (newest first)
+    history = load_alerts(limit=100)
+    table.rows = [_alert_to_row(a, -i) for i, a in enumerate(history, 1)]  # negative ids: never clash with new ones
+    if history:
+        info.text = f"{len(history)} alert(s) loaded from history"
+
+    def drain_alert_queue():
+        # runs in the UI loop: takes alerts put into the queue by the sniffer thread
+        new_rows = []
+        while True:
+            try:
+                alert = alert_queue.get_nowait()
+            except queue.Empty:
+                break
+            save_alert(alert)
+            counter["count"] += 1
+            new_rows.append(_alert_to_row(alert, counter["count"]))
+            ui.notify(f"{alert.type} from {alert.source_ip}",
+                      type="negative" if alert.severity == "high" else "warning")
+        if new_rows:
+            table.rows = list(reversed(new_rows)) + table.rows   # newest on top
+            info.text = f"{counter['count']} new alert(s) this session"
+
+    ui.timer(0.5, drain_alert_queue)
+
+    def clear_view():
+        # only clears the table on screen; alerts stay in netwatch.db
+        table.rows = []
+        counter["count"] = 0
+        info.text = "View cleared (alerts are still stored in netwatch.db)."
+
+    clear_button.on_click(clear_view)
+
+    return counter
