@@ -72,8 +72,8 @@ def build_ui():
     with ui.header().classes("items-center bg-slate-800"):
         ui.label("NetWatch").classes("text-xl font-bold")
         ui.space()
-        monitor_switch = ui.switch("Live monitoring").props("color=green dark")
-
+        # value=sniffer.running: after a page reload the switch shows the real state
+        monitor_switch = ui.switch("Live monitoring", value=sniffer.running).props("color=green dark")
     with ui.tabs().classes("w-full") as tabs:
         devices_tab = ui.tab("Devices", icon="lan")
         ports_tab = ui.tab("Ports", icon="radar")
