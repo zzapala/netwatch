@@ -1,3 +1,163 @@
+# NetWatch
+
+A small network monitoring tool for a home lab: it discovers devices on the local
+network, scans their TCP ports and detects **port scans** and **ARP spoofing**
+in real time. Results are shown in a web dashboard and alerts are stored in SQLite.
+
+Built in Python with Scapy and NiceGUI, and tested in a UTM virtual-machine lab
+against real attacks (Nmap, arpspoof).
+
+![Alerts tab](docs/alerts.png)
+
+## Features
+
+- **Device discovery**: ARP scan of the local subnet, with vendor lookup from the MAC address (OUI).
+- **Port scanner**: multithreaded TCP connect scan with live progress.
+- **Live detection**: a packet sniffer feeds a detection engine that raises alerts for
+  - port scans (many different ports from one host in a short time),
+  - ARP spoofing (a different MAC claiming a known IP, `high` severity for the gateway).
+- **Dashboard**: three tabs (Devices, Ports, Alerts) with a live-monitoring switch.
+- **Alert history**: alerts are saved to SQLite and reloaded on startup.
+- **Unit tests** for the detection rules and the storage layer (pytest).
+
+| Devices | Ports |
+|---|---|
+| ![Devices tab](docs/devices.png) | ![Ports tab](docs/ports.png) |
+
+## Architecture
+
+```
+network (bridge100)
+      │ packets
+      ▼
+ detector/sniffer.py      Scapy AsyncSniffer + BPF filter (ARP, TCP SYN without ACK)
+      │ events: (time, source IP, port) / (time, IP, MAC)
+      ▼
+ detector/engine.py       detection rules - pure Python, no network access
+      │ Alert
+      ▼
+ queue.Queue ──▶ gui/dashboard.py (NiceGUI)  ──▶ storage/db.py (SQLite)
+```
+
+Design decisions:
+
+- **The detection engine never touches the network.** It receives simple events and returns
+  alerts, and the event carries its own timestamp. Every rule can therefore be unit-tested by
+  feeding hand-made events, including "waiting" 60 seconds by simply passing a larger timestamp.
+- **Background work never updates the UI directly.** Scans and the sniffer run in background
+  threads. They only write to plain state (scan progress) or a thread-safe `queue.Queue` (alerts),
+  and `ui.timer` callbacks copy that into the UI.
+- **Callbacks decouple modules.** The scanner reports progress through `on_progress`, and the sniffer
+  reports alerts through `on_alert`. The same code works in the console and in the dashboard.
+
+### Project structure
+
+```
+netwatch/
+├── main.py              # entry point: starts the dashboard
+├── benchmark.py         # scanner performance measurements
+├── scanner/
+│   ├── discovery.py     # ARP device discovery
+│   └── ports.py         # multithreaded TCP port scanner
+├── detector/
+│   ├── engine.py        # detection rules
+│   └── sniffer.py       # live packet capture -> engine
+├── storage/
+│   └── db.py            # SQLite alert storage
+├── gui/
+│   └── dashboard.py     # NiceGUI web dashboard
+├── tests/               # pytest unit tests
+└── docs/                # screenshots
+```
+
+## Getting started
+
+### Requirements
+
+- macOS (tested on Apple Silicon) with Python 3.11+
+- Permission to capture packets: either membership in the `access_bpf` group
+  (installed by Wireshark's ChmodBPF) or running with `sudo`
+
+### Installation
+
+```bash
+git clone https://github.com/zzapala/netwatch.git
+cd netwatch
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+### Run
+
+```bash
+python main.py
+```
+
+Then open http://localhost:8080.
+
+The lab settings (interface `bridge100`, network `192.168.64.0/24`, gateway `192.168.64.1`)
+are constants at the top of `gui/dashboard.py`.
+
+### Tests
+
+```bash
+python -m pytest -v
+```
+
+## Lab setup
+
+- **Host:** MacBook running NetWatch, listening on `bridge100` (UTM "Shared Network"),
+  address `192.168.64.1`.
+- **Attacker VM:** Ubuntu (ARM64) in UTM, address `192.168.64.4`, with `nmap` and `dsniff`
+  (`arpspoof`), plus SSH (port 22) and a Python HTTP server (port 8080) as scan targets.
+
+## Detection rules
+
+### Port scan
+An alert is raised when a single source IP sends TCP SYN packets to
+**at least 15 different ports within a 5-second sliding window**.
+
+- Repeated connections to the *same* port (e.g. a browser opening several HTTPS connections)
+  do not count, because only **distinct** ports are counted.
+- Each source IP is tracked separately.
+- SYN packets sent by this host itself are ignored, so NetWatch's own port scanner does not
+  trigger alerts.
+- A **30-second cooldown** per (alert type, source IP) prevents a single scan from producing
+  thousands of alerts. Cooldowns are kept per alert type, so one rule never suppresses another
+  (e.g. an ARP alert does not hide a port-scan alert from the same host).
+
+All three values are configurable in `DetectionEngine(...)`.
+
+### ARP spoofing
+The engine remembers the **first MAC address seen** for each IP and treats it as trusted.
+If a different MAC later claims the same IP, an alert is raised:
+
+- `high` severity if the IP is the gateway,
+- `medium` for any other host.
+
+The trusted MAC is intentionally **not** replaced after an alert. Replacing it would make the
+engine accept the attacker's MAC after the first alert, stay silent during the rest of the attack,
+and then flag the legitimate device when it reappears.
+
+## Lab results
+
+All attacks were run from the attacker VM (`192.168.64.4`) against the host (`192.168.64.1`)
+with live monitoring enabled, waiting at least 30 s (cooldown) between tests.
+
+| # | Test | Command | Expected | Result |
+|---|---|---|---|---|
+| 1 | TCP connect scan | `nmap -sT 192.168.64.1` | alert | `port_scan` alert |
+| 2 | SYN (half-open) scan | `sudo nmap -sS 192.168.64.1` | alert | `port_scan` alert |
+| 3 | Probe of 3 ports | `nmap -p 22,80,443 192.168.64.1` | no alert | no alert |
+| 4 | Slow scan | `nmap -T1 -p 1-30 192.168.64.1` | no alert (known limitation) | no alert |
+| 5 | NetWatch's own port scan | Ports tab, ports 1-1024 | no alert | no alert |
+| 6 | ARP spoofing of the gateway | `sudo arpspoof -i enp0s1 192.168.64.1` | `high` alert | `arp_spoof` alert, `high` |
+| 7 | Ongoing ARP spoofing (> 30 s) | same as 6 | repeated alert after cooldown | alert every ~30 s |
+
+The half-open SYN scan (test 2) never completes the TCP handshake, so it leaves no entries in
+application logs. NetWatch still detects it, because detection works on packets, not connections.
+
 ## Findings: slow scans on macOS caused by ECN fallback
 
 ### Symptom
@@ -35,45 +195,22 @@ closed port costs the full timeout.
 After temporarily disabling outbound ECN negotiation
 (`sudo sysctl -w net.inet.tcp.ecn_initiate_out=0`), the same single-port test
 returned `ECONNREFUSED` in **0.34 ms** instead of 1.00 s (~3000× faster).
-The full 1–10000 scan took **<X.XX> s** instead of 50.2 s.
+ECN was restored to the default afterwards.
 
 ### Impact on the scanner
 Scan **results are correct** either way: closed ports are never reported as open.
 Only scan duration is affected. The scanner does not modify system settings.
-ECN was disabled only for this experiment and then restored.
 
 ![Wireshark capture](docs/wireshark_ecn.png)
 
+## Known issues
 
-## Detection rules
-
-The detection engine (`detector/engine.py`) is pure Python with no network access.
-It receives simple events (time, source IP, port / MAC) and returns alerts, which makes
-every rule unit-testable without a live network (see `tests/test_engine.py`).
-
-### Port scan
-An alert is raised when a single source IP sends TCP SYN packets to
-**at least 15 different ports within a 5-second sliding window**.
-
-- Repeated connections to the *same* port (e.g. a browser opening several
-  HTTPS connections) do not count, because only **distinct** ports are counted.
-- Each source IP is tracked separately.
-- A **30-second cooldown** per (alert type, source IP) prevents a single scan
-  from producing thousands of alerts. Cooldowns are kept per alert type, so one rule
-  never suppresses another (e.g. an ARP alert does not hide a port-scan alert from the same host).
-
-All three values are configurable in `DetectionEngine(...)`.
-
-### ARP spoofing
-The engine remembers the **first MAC address seen** for each IP and treats it as trusted.
-If a different MAC later claims the same IP, an alert is raised:
-
-- `high` severity if the IP is the gateway,
-- `medium` for any other host.
-
-The trusted MAC is intentionally **not** replaced after an alert. Replacing it would make
-the engine accept the attacker's MAC after the first alert, stay silent during the
-rest of the attack, and then flag the legitimate device when it reappears.
+- **Repeated large scans in quick succession** (e.g. ports 1–10000 every few seconds) became
+  slower in the lab and occasionally missed open ports, even with few worker threads. The root
+  cause is not confirmed yet. The dashboard therefore defaults to a list of 24 common ports, and the
+  scanner defaults to 100 workers with a 1 s timeout.
+- The browser page may reload if its connection to the server is interrupted (e.g. under heavy
+  packet load during a scan). The monitoring switch always reflects the real sniffer state after a reload.
 
 ## Limitations
 
@@ -82,11 +219,27 @@ rest of the attack, and then flag the legitimate device when it reappears.
   trade-off between detection coverage and false positives, documented by
   `test_slow_scan_not_detected`. A possible improvement is a second, long-window rule
   (e.g. 50 ports in 10 minutes) with lower severity.
-- **First-seen MAC is trusted.** If NetWatch starts while an ARP spoofing attack is
-  already in progress, the attacker's MAC is learned as trusted. A legitimate MAC change
-  (e.g. a replaced router) keeps raising alerts. A manually approved list of trusted
-  devices would address both cases.
+- **First-seen MAC is trusted, and it is kept in memory only.** If NetWatch starts while an ARP
+  spoofing attack is already in progress, the attacker's MAC is learned as trusted.
+  *Observed in the lab:* after restarting NetWatch during an ongoing attack, the attacker's MAC was
+  learned for the gateway and the real gateway was flagged instead. A persistent, manually approved
+  list of trusted devices would address this.
 - **Only traffic visible to this host is analysed.** On a switched network, the host does not
   see traffic between other devices. NetWatch detects attacks aimed at the machine it runs on,
-  plus broadcast traffic such as ARP requests.
+  plus broadcast traffic such as ARP.
 - **IPv4 only.**
+- The port scanner is a TCP connect scan: it does not distinguish *closed* from *filtered*
+  ports, and the service name is only guessed from the port number.
+
+## Possible improvements
+
+- Second, long-window rule for slow scans
+- Trusted-device list stored in the database (with the host's own MAC always trusted)
+- Banner grabbing to identify services instead of guessing from the port number
+- Distributed sensors: a headless sniffer on other machines sending alerts to this dashboard
+- Detection of UDP scans and ping sweeps
+
+## Ethics
+
+NetWatch and the attack commands in this README are meant **only for networks you own or are
+explicitly allowed to test**. All tests described here were run in an isolated virtual-machine lab.
