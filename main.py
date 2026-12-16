@@ -6,4 +6,4 @@ build_ui()
 
 if __name__ in {"__main__", "__mp_main__"}:
     # reload=False: auto-reload would restart the app on every file save
-    ui.run(title="NetWatch", reload=False)
+    ui.run(title="NetWatch", reload=False, reconnect_timeout=30)

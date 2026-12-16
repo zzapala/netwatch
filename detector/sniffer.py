@@ -31,6 +31,10 @@ class Sniffer:
         self._sniffer.stop()
         self._sniffer = None
 
+    @property
+    def running(self) -> bool:
+        return self._sniffer is not None
+
     def _handle_packet(self, pkt):
         if pkt.haslayer(TCP):
             if pkt[IP].src == self.own_ip:
