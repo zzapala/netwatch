@@ -51,11 +51,6 @@ class DetectionEngine:
         )
 
     def process_arp(self, time: float, ip: str, mac: str) -> Alert | None:
-        # TODO:
-        # 1. jeśli IP nieznane -> zapamiętaj MAC, brak alarmu
-        # 2. jeśli MAC taki sam jak zapamiętany -> brak alarmu
-        # 3. jeśli inny -> Alert ("high" jeśli to gateway_ip, inaczej "medium")
-        ...
         if ip not in self.known_macs:
             self.known_macs[ip] = mac
             return None
